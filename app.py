@@ -1,3 +1,4 @@
+
 import streamlit as st
 import requests
 import pandas as pd
@@ -8,218 +9,661 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 import re
 
-st.set_page_config(page_title="Growth99 Robots.txt & Sitemap Auditor", page_icon="🔎", layout="wide")
+st.set_page_config(
+    page_title="Growth99 Robots.txt & Sitemap Auditor",
+    page_icon="🔎",
+    layout="wide"
+)
 
 HEADERS = {"User-Agent": "Growth99SEOAuditBot/1.0"}
 TIMEOUT = 15
 
-def base_url(value):
-    value = value.strip()
-    if not value:
-        raise ValueError("Enter a website URL.")
-    if not re.match(r"^https?://", value, re.I):
-        value = "https://" + value
-    p = urlparse(value)
-    if not p.netloc:
-        raise ValueError("Enter a valid domain.")
-    return f"{p.scheme}://{p.netloc}"
+
+# -----------------------------
+# URL UTILITIES
+# -----------------------------
 
 def normalize(url):
     p = urlparse(url.strip())
     host = (p.hostname or "").lower()
     scheme = p.scheme.lower()
     path = re.sub(r"/+", "/", p.path or "/")
+
     if path != "/":
         path = path.rstrip("/")
+
     return urlunparse((scheme, host, path, "", p.query, ""))
 
-def fetch(url):
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT, allow_redirects=True)
-        result = {"URL": url, "Status": r.status_code, "Final URL": r.url,
-                  "Redirect": normalize(url) != normalize(r.url), "Error": ""}
-        r.close()
-        return result
-    except requests.RequestException as e:
-        return {"URL": url, "Status": None, "Final URL": "", "Redirect": False, "Error": str(e)}
 
-def fetch_text(url):
-    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT, allow_redirects=True)
-    r.raise_for_status()
-    return r.text, r.url, r.status_code
+def clean_base(value):
+    value = value.strip()
 
-def robots_check(base):
+    if not value:
+        raise ValueError("Enter a website URL.")
+
+    if not re.match(r"^https?://", value, re.I):
+        value = "https://" + value
+
+    p = urlparse(value)
+
+    if not p.netloc:
+        raise ValueError("Enter a valid website URL.")
+
+    return f"{p.scheme}://{p.netloc}"
+
+
+def get_text(url):
+    response = requests.get(
+        url,
+        headers=HEADERS,
+        timeout=TIMEOUT,
+        allow_redirects=True
+    )
+
+    response.raise_for_status()
+
+    return response.text, response.url, response.status_code
+
+
+# -----------------------------
+# ROBOTS.TXT AUDIT
+# -----------------------------
+
+def check_robots(base):
+
     url = urljoin(base + "/", "robots.txt")
-    issues, sitemap_directives = [], []
+
+    issues = []
+    sitemap_directives = []
+
     try:
-        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-        if r.status_code != 200:
-            issues.append({"Issue": "Robots.txt unavailable", "URL": url,
-                           "Details": f"HTTP {r.status_code}"})
+
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            timeout=TIMEOUT
+        )
+
+        if response.status_code != 200:
+
+            issues.append({
+                "Issue": "Robots.txt unavailable",
+                "Source": "Robots.txt",
+                "URL": url,
+                "Status": response.status_code,
+                "Details": f"Robots.txt returned HTTP {response.status_code}."
+            })
+
         else:
-            for line in r.text.splitlines():
+
+            for line in response.text.splitlines():
+
                 line = line.strip()
+
                 if line.lower().startswith("sitemap:"):
-                    sitemap_directives.append(line.split(":", 1)[1].strip())
-            if not r.text.strip():
-                issues.append({"Issue": "Robots.txt is empty", "URL": url,
-                               "Details": "The file returned HTTP 200 but contains no directives."})
-        r.close()
-    except requests.RequestException as e:
-        issues.append({"Issue": "Robots.txt request failed", "URL": url, "Details": str(e)})
+
+                    sitemap_directives.append(
+                        line.split(":", 1)[1].strip()
+                    )
+
+            if not response.text.strip():
+
+                issues.append({
+                    "Issue": "Robots.txt is empty",
+                    "Source": "Robots.txt",
+                    "URL": url,
+                    "Status": 200,
+                    "Details": "The file loaded but contains no directives."
+                })
+
+        response.close()
+
+    except requests.RequestException as exc:
+
+        issues.append({
+            "Issue": "Robots.txt request failed",
+            "Source": "Robots.txt",
+            "URL": url,
+            "Status": "",
+            "Details": str(exc)
+        })
+
     return issues, sitemap_directives
 
-def parse_xml(url, seen=None, depth=0):
+
+# -----------------------------
+# XML SITEMAP AUDIT
+# -----------------------------
+
+def parse_xml_sitemap(url, seen=None, depth=0):
+
     if seen is None:
         seen = set()
-    urls, issues = [], []
+
+    urls = []
+    issues = []
+
     if url in seen or depth > 5:
-        return urls, [{"Issue": "Repeated sitemap reference or nesting limit", "URL": url,
-                       "Details": "The sitemap index references a sitemap repeatedly or is nested too deeply."}]
+
+        issues.append({
+            "Issue": "Repeated sitemap reference or nesting limit",
+            "Source": "XML Sitemap",
+            "URL": url,
+            "Status": "",
+            "Details": "Repeated sitemap reference or excessive nesting."
+        })
+
+        return urls, issues
+
     seen.add(url)
+
     try:
-        body, _, _ = fetch_text(url)
+
+        body, _, _ = get_text(url)
+
         root = ET.fromstring(body)
-        kind = root.tag.split("}")[-1].lower()
-        if kind == "sitemapindex":
-            children = [x.text.strip() for x in root.findall(".//{*}sitemap/{*}loc") if x.text and x.text.strip()]
+
+        root_type = root.tag.split("}")[-1].lower()
+
+        if root_type == "sitemapindex":
+
+            children = [
+                loc.text.strip()
+                for loc in root.findall(".//{*}sitemap/{*}loc")
+                if loc.text and loc.text.strip()
+            ]
+
             if not children:
-                issues.append({"Issue": "Empty XML sitemap index", "URL": url, "Details": "No child sitemap locations found."})
+
+                issues.append({
+                    "Issue": "Empty XML sitemap index",
+                    "Source": "XML Sitemap",
+                    "URL": url,
+                    "Status": "",
+                    "Details": "No child sitemap URLs found."
+                })
+
             for child in children:
-                child_urls, child_issues = parse_xml(child, seen, depth + 1)
+
+                child_urls, child_issues = parse_xml_sitemap(
+                    child, seen, depth + 1
+                )
+
                 urls.extend(child_urls)
                 issues.extend(child_issues)
-        elif kind == "urlset":
-            urls = [x.text.strip() for x in root.findall(".//{*}url/{*}loc") if x.text and x.text.strip()]
+
+        elif root_type == "urlset":
+
+            urls = [
+                loc.text.strip()
+                for loc in root.findall(".//{*}url/{*}loc")
+                if loc.text and loc.text.strip()
+            ]
+
             if not urls:
-                issues.append({"Issue": "XML sitemap contains no URLs", "URL": url, "Details": "No loc elements found."})
+
+                issues.append({
+                    "Issue": "XML sitemap contains no URLs",
+                    "Source": "XML Sitemap",
+                    "URL": url,
+                    "Status": "",
+                    "Details": "No loc URLs were found."
+                })
+
         else:
-            issues.append({"Issue": "Unexpected XML root element", "URL": url, "Details": f"Found root element: {kind}"})
-    except ET.ParseError as e:
-        issues.append({"Issue": "Invalid XML sitemap", "URL": url, "Details": str(e)})
-    except requests.RequestException as e:
-        issues.append({"Issue": "XML sitemap unavailable", "URL": url, "Details": str(e)})
-    except Exception as e:
-        issues.append({"Issue": "XML sitemap parsing error", "URL": url, "Details": str(e)})
+
+            issues.append({
+                "Issue": "Unexpected XML root element",
+                "Source": "XML Sitemap",
+                "URL": url,
+                "Status": "",
+                "Details": f"Unexpected root element: {root_type}."
+            })
+
+    except ET.ParseError as exc:
+
+        issues.append({
+            "Issue": "Invalid XML sitemap",
+            "Source": "XML Sitemap",
+            "URL": url,
+            "Status": "",
+            "Details": str(exc)
+        })
+
+    except requests.RequestException as exc:
+
+        issues.append({
+            "Issue": "XML sitemap unavailable",
+            "Source": "XML Sitemap",
+            "URL": url,
+            "Status": "",
+            "Details": str(exc)
+        })
+
+    except Exception as exc:
+
+        issues.append({
+            "Issue": "XML sitemap parsing error",
+            "Source": "XML Sitemap",
+            "URL": url,
+            "Status": "",
+            "Details": str(exc)
+        })
+
     return urls, issues
 
+
+# -----------------------------
+# HTML SITEMAP AUDIT
+# -----------------------------
+
 def parse_html_sitemap(url):
+
     try:
-        body, final_url, _ = fetch_text(url)
+
+        body, final_url, _ = get_text(url)
+
         soup = BeautifulSoup(body, "html.parser")
+
         links = []
-        for a in soup.find_all("a", href=True):
-            link = urljoin(final_url, a["href"].strip())
+
+        for anchor in soup.find_all("a", href=True):
+
+            link = urljoin(final_url, anchor["href"].strip())
+
             if urlparse(link).scheme in ("http", "https"):
                 links.append(link)
+
         if not links:
-            return [], [{"Issue": "No links found in HTML sitemap", "URL": url,
-                          "Details": "The page loaded, but no HTTP/HTTPS links were extracted."}]
+
+            return [], [{
+                "Issue": "No links found in HTML sitemap",
+                "Source": "HTML Sitemap",
+                "URL": url,
+                "Status": 200,
+                "Details": "The page loaded but no HTTP/HTTPS links were found."
+            }]
+
         return links, []
-    except requests.RequestException as e:
-        return [], [{"Issue": "HTML sitemap unavailable", "URL": url, "Details": str(e)}]
 
-def duplicates(urls, source):
-    counts = Counter(normalize(u) for u in urls)
-    rows = []
-    for key, count in counts.items():
-        if count > 1:
-            originals = [u for u in urls if normalize(u) == key]
-            rows.append({"Issue": "Duplicate URL", "Source": source, "URL": key,
-                         "Occurrences": count, "Details": " | ".join(originals)})
-    return rows
+    except requests.RequestException as exc:
 
-def check_urls(urls, source, limit):
-    unique = list(dict.fromkeys(urls))[:limit]
+        return [], [{
+            "Issue": "HTML sitemap unavailable",
+            "Source": "HTML Sitemap",
+            "URL": url,
+            "Status": "",
+            "Details": str(exc)
+        }]
+
+
+# -----------------------------
+# DUPLICATE URL CHECK
+# -----------------------------
+
+def find_duplicates(urls, source):
+
+    counts = Counter(normalize(url) for url in urls)
+
     issues = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(fetch, u) for u in unique]
-        for f in as_completed(futures):
-            r = f.result()
-            status = r["Status"]
-            if r["Error"]:
-                issues.append({"Issue": "URL request failed", "Source": source, "URL": r["URL"],
-                               "Status": "", "Details": r["Error"]})
-            elif status >= 400:
-                issues.append({"Issue": "Broken URL", "Source": source, "URL": r["URL"],
-                               "Status": status, "Details": f"HTTP {status}"})
-            elif r["Redirect"]:
-                issues.append({"Issue": "Redirecting URL", "Source": source, "URL": r["URL"],
-                               "Status": status, "Details": f"Redirects to {r['Final URL']}"})
-    if len(urls) > limit:
-        issues.append({"Issue": "URL check limit reached", "Source": source, "URL": "",
-                       "Status": "", "Details": f"Checked {limit} of {len(set(urls))} unique URLs. Increase the limit to check more."})
+
+    for normalized_url, count in counts.items():
+
+        if count > 1:
+
+            originals = [
+                url for url in urls
+                if normalize(url) == normalized_url
+            ]
+
+            issues.append({
+                "Issue": "Duplicate URL",
+                "Source": source,
+                "URL": normalized_url,
+                "Status": "",
+                "Details": f"Found {count} occurrences: " + " | ".join(originals)
+            })
+
     return issues
 
+
+# -----------------------------
+# BROKEN URL & REDIRECT CHECK
+# -----------------------------
+
+def check_page_urls(urls, source, limit):
+
+    unique_urls = list(dict.fromkeys(urls))
+
+    urls_to_check = unique_urls[:limit]
+
+    issues = []
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+
+        futures = {
+            executor.submit(
+                requests.get,
+                url,
+                headers=HEADERS,
+                timeout=TIMEOUT,
+                allow_redirects=True
+            ): url
+
+            for url in urls_to_check
+        }
+
+        for future in as_completed(futures):
+
+            original_url = futures[future]
+
+            try:
+
+                response = future.result()
+
+                status = response.status_code
+                final_url = response.url
+
+                response.close()
+
+                if status >= 400:
+
+                    issues.append({
+                        "Issue": "Broken URL",
+                        "Source": source,
+                        "URL": original_url,
+                        "Status": status,
+                        "Details": f"URL returned HTTP {status}."
+                    })
+
+                elif normalize(original_url) != normalize(final_url):
+
+                    issues.append({
+                        "Issue": "Redirecting URL",
+                        "Source": source,
+                        "URL": original_url,
+                        "Status": status,
+                        "Details": f"Redirects to {final_url}."
+                    })
+
+            except requests.RequestException as exc:
+
+                issues.append({
+                    "Issue": "URL request failed",
+                    "Source": source,
+                    "URL": original_url,
+                    "Status": "",
+                    "Details": str(exc)
+                })
+
+    if len(unique_urls) > limit:
+
+        issues.append({
+            "Issue": "URL check limit reached",
+            "Source": source,
+            "URL": "",
+            "Status": "",
+            "Details": f"Checked {limit} of {len(unique_urls)} unique URLs."
+        })
+
+    return issues
+
+
+# -----------------------------
+# DASHBOARD
+# -----------------------------
+
 st.title("Growth99 Robots.txt & Sitemap Auditor")
-st.caption("Checks Robots.txt, XML sitemap, HTML sitemap, duplicate URLs, broken URLs, and redirects.")
+
+st.caption(
+    "Automated Robots.txt, XML Sitemap and HTML Sitemap validation."
+)
 
 with st.sidebar:
-    st.header("Audit settings")
-    limit = st.number_input("Maximum unique URLs to check per sitemap", min_value=10, max_value=10000,
-                            value=500, step=100)
-    st.caption("Successful checks are hidden. Only detected issues are displayed.")
 
-with st.form("audit"):
-    domain = st.text_input("Website URL", placeholder="https://example.com")
-    xml_input = st.text_input("XML sitemap URL (optional)", placeholder="Auto-detect from robots.txt or try /sitemap.xml")
-    html_input = st.text_input("HTML sitemap URL (optional)", placeholder="e.g. https://example.com/sitemap/")
-    run = st.form_submit_button("Run Audit", type="primary", use_container_width=True)
+    st.header("Audit Settings")
 
-if run:
+    url_limit = st.number_input(
+        "Maximum URLs to check per sitemap",
+        min_value=10,
+        max_value=10000,
+        value=500,
+        step=100
+    )
+
+    st.caption("Only detected issues are displayed.")
+
+
+# -----------------------------
+# INPUT
+# -----------------------------
+
+with st.form("audit_form"):
+
+    website = st.text_input(
+        "Website URL",
+        placeholder="https://example.com"
+    )
+
+    xml_url_input = st.text_input(
+        "XML Sitemap URL (Optional)",
+        placeholder="Auto-detect from robots.txt or try /sitemap.xml"
+    )
+
+    html_url_input = st.text_input(
+        "HTML Sitemap URL (Optional)",
+        placeholder="Enter HTML sitemap URL"
+    )
+
+    submitted = st.form_submit_button(
+        "Run Audit",
+        type="primary",
+        use_container_width=True
+    )
+
+
+# -----------------------------
+# RUN AUDIT
+# -----------------------------
+
+if submitted:
+
     try:
-        base = base_url(domain)
-        all_issues = []
+
+        base = clean_base(website)
+
+        # Robots audit
 
         with st.spinner("Checking Robots.txt..."):
-            robot_issues, directives = robots_check(base)
-            all_issues.extend(robot_issues)
+
+            robots_issues, sitemap_directives = check_robots(base)
+
+        # XML sitemap audit
+
+        xml_targets = (
+            [xml_url_input.strip()]
+            if xml_url_input.strip()
+            else (
+                sitemap_directives
+                if sitemap_directives
+                else [urljoin(base + "/", "sitemap.xml")]
+            )
+        )
 
         xml_urls = []
-        xml_targets = [xml_input.strip()] if xml_input.strip() else (directives or [urljoin(base + "/", "sitemap.xml")])
-        with st.spinner("Checking XML sitemap..."):
-            for target in dict.fromkeys(xml_targets):
-                found, problems = parse_xml(target)
-                xml_urls.extend(found)
-                all_issues.extend(problems)
-            all_issues.extend(duplicates(xml_urls, "XML Sitemap"))
-            all_issues.extend(check_urls(xml_urls, "XML Sitemap", int(limit)))
+        xml_issues = []
+
+        with st.spinner("Checking XML Sitemap..."):
+
+            for sitemap_url in dict.fromkeys(xml_targets):
+
+                found_urls, found_issues = parse_xml_sitemap(
+                    sitemap_url
+                )
+
+                xml_urls.extend(found_urls)
+                xml_issues.extend(found_issues)
+
+            xml_issues.extend(
+                find_duplicates(xml_urls, "XML Sitemap")
+            )
+
+            xml_issues.extend(
+                check_page_urls(
+                    xml_urls,
+                    "XML Sitemap",
+                    int(url_limit)
+                )
+            )
+
+        # HTML sitemap audit
+
+        if html_url_input.strip():
+
+            html_targets = [html_url_input.strip()]
+
+        else:
+
+            html_targets = [
+                urljoin(base + "/", "sitemap/"),
+                urljoin(base + "/", "sitemap.html")
+            ]
 
         html_urls = []
-        html_targets = [html_input.strip()] if html_input.strip() else [
-            urljoin(base + "/", "sitemap/"), urljoin(base + "/", "sitemap.html")
+        html_issues = []
+
+        with st.spinner("Checking HTML Sitemap..."):
+
+            for sitemap_url in dict.fromkeys(html_targets):
+
+                found_urls, found_issues = parse_html_sitemap(
+                    sitemap_url
+                )
+
+                html_urls.extend(found_urls)
+
+                if html_url_input.strip():
+                    html_issues.extend(found_issues)
+
+            if not html_url_input.strip() and not html_urls:
+
+                html_issues.append({
+                    "Issue": "HTML sitemap not found",
+                    "Source": "HTML Sitemap",
+                    "URL": " | ".join(html_targets),
+                    "Status": "",
+                    "Details": "Neither default HTML sitemap path was found. Enter the correct URL if your site uses a custom path."
+                })
+
+            html_issues.extend(
+                find_duplicates(html_urls, "HTML Sitemap")
+            )
+
+            html_issues.extend(
+                check_page_urls(
+                    html_urls,
+                    "HTML Sitemap",
+                    int(url_limit)
+                )
+            )
+
+        # -----------------------------
+        # TOP STATUS INDICATORS
+        # -----------------------------
+
+        st.subheader("Audit Status")
+
+        col1, col2, col3 = st.columns(3)
+
+        status_data = [
+            ("Robots.txt", robots_issues),
+            ("XML Sitemap", xml_issues),
+            ("HTML Sitemap", html_issues)
         ]
-        with st.spinner("Checking HTML sitemap..."):
-            successful_html_found = False
-            for target in dict.fromkeys(html_targets):
-                found, problems = parse_html_sitemap(target)
-                if found:
-                    successful_html_found = True
-                    html_urls.extend(found)
-                # If using automatic paths, report unavailable only if neither path works.
-                if html_input.strip():
-                    all_issues.extend(problems)
-            if not html_input.strip() and not successful_html_found:
-                all_issues.append({"Issue": "HTML sitemap not found", "Source": "HTML Sitemap",
-                                   "URL": " | ".join(html_targets),
-                                   "Details": "Neither default HTML sitemap path could be read. Enter the correct HTML sitemap URL if it uses a custom path."})
-            all_issues.extend(duplicates(html_urls, "HTML Sitemap"))
-            all_issues.extend(check_urls(html_urls, "HTML Sitemap", int(limit)))
 
-        st.subheader("Audit results")
+        for column, (label, issue_list) in zip(
+            [col1, col2, col3],
+            status_data
+        ):
+
+            with column:
+
+                if issue_list:
+
+                    st.error(
+                        f"🔴 {label}\n\nIssues Found: {len(issue_list)}"
+                    )
+
+                else:
+
+                    st.success(
+                        f"🟢 {label}\n\nOK"
+                    )
+
+        st.divider()
+
+        # -----------------------------
+        # ISSUES ONLY
+        # -----------------------------
+
+        all_issues = (
+            robots_issues +
+            xml_issues +
+            html_issues
+        )
+
+        st.subheader("Detected Issues")
+
         if all_issues:
-            st.error(f"{len(all_issues)} issue(s) detected")
-            df = pd.DataFrame(all_issues)
-            preferred = ["Issue", "Source", "URL", "Status", "Occurrences", "Details"]
-            df = df[[c for c in preferred if c in df.columns]]
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button("Download issues CSV", df.to_csv(index=False).encode("utf-8-sig"),
-                               file_name="growth99-seo-audit-issues.csv", mime="text/csv")
-        else:
-            st.success("No issues found. Everything is working correctly!")
 
-    except Exception as e:
-        st.error(f"Audit could not be completed: {e}")
+            st.warning(
+                f"{len(all_issues)} issue(s) detected."
+            )
+
+            issues_df = pd.DataFrame(all_issues)
+
+            columns = [
+                "Issue",
+                "Source",
+                "URL",
+                "Status",
+                "Details"
+            ]
+
+            issues_df = issues_df[
+                [col for col in columns if col in issues_df.columns]
+            ]
+
+            st.dataframe(
+                issues_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.download_button(
+                "Download Issues CSV",
+                data=issues_df.to_csv(
+                    index=False
+                ).encode("utf-8-sig"),
+                file_name="growth99-robots-sitemap-issues.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.success(
+                "No issues found. Robots.txt, XML Sitemap, and HTML Sitemap checks passed."
+            )
+
+    except Exception as exc:
+
+        st.error(
+            f"Audit could not be completed: {exc}"
+        )
+
 
 st.divider()
-st.caption("Growth99 SEO Audit Tools | Run audits only on websites you are authorized to check.")
+
+st.caption(
+    "Growth99 SEO Audit Tools | Run audits only on websites you are authorized to check."
+)
