@@ -1,669 +1,288 @@
-
-import streamlit as st
-import requests
-import pandas as pd
-import xml.etree.ElementTree as ET
-from bs4 import BeautifulSoup
-from urllib.parse import urlparse, urljoin, urlunparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from collections import Counter
-import re
-
-st.set_page_config(
-    page_title="Growth99 Robots.txt & Sitemap Auditor",
-    page_icon="🔎",
-    layout="wide"
-)
-
-HEADERS = {"User-Agent": "Growth99SEOAuditBot/1.0"}
-TIMEOUT = 15
-
-
-# -----------------------------
-# URL UTILITIES
-# -----------------------------
-
-def normalize(url):
-    p = urlparse(url.strip())
-    host = (p.hostname or "").lower()
-    scheme = p.scheme.lower()
-    path = re.sub(r"/+", "/", p.path or "/")
-
-    if path != "/":
-        path = path.rstrip("/")
-
-    return urlunparse((scheme, host, path, "", p.query, ""))
-
-
-def clean_base(value):
-    value = value.strip()
-
-    if not value:
-        raise ValueError("Enter a website URL.")
-
-    if not re.match(r"^https?://", value, re.I):
-        value = "https://" + value
-
-    p = urlparse(value)
-
-    if not p.netloc:
-        raise ValueError("Enter a valid website URL.")
-
-    return f"{p.scheme}://{p.netloc}"
-
-
-def get_text(url):
-    response = requests.get(
-        url,
-        headers=HEADERS,
-        timeout=TIMEOUT,
-        allow_redirects=True
-    )
-
-    response.raise_for_status()
-
-    return response.text, response.url, response.status_code
-
-
-# -----------------------------
-# ROBOTS.TXT AUDIT
-# -----------------------------
-
-def check_robots(base):
-
-    url = urljoin(base + "/", "robots.txt")
-
-    issues = []
-    sitemap_directives = []
-
-    try:
-
-        response = requests.get(
-            url,
-            headers=HEADERS,
-            timeout=TIMEOUT
-        )
-
-        if response.status_code != 200:
-
-            issues.append({
-                "Issue": "Robots.txt unavailable",
-                "Source": "Robots.txt",
-                "URL": url,
-                "Status": response.status_code,
-                "Details": f"Robots.txt returned HTTP {response.status_code}."
-            })
-
-        else:
-
-            for line in response.text.splitlines():
-
-                line = line.strip()
-
-                if line.lower().startswith("sitemap:"):
-
-                    sitemap_directives.append(
-                        line.split(":", 1)[1].strip()
-                    )
-
-            if not response.text.strip():
-
-                issues.append({
-                    "Issue": "Robots.txt is empty",
-                    "Source": "Robots.txt",
-                    "URL": url,
-                    "Status": 200,
-                    "Details": "The file loaded but contains no directives."
-                })
-
-        response.close()
-
-    except requests.RequestException as exc:
-
-        issues.append({
-            "Issue": "Robots.txt request failed",
-            "Source": "Robots.txt",
-            "URL": url,
-            "Status": "",
-            "Details": str(exc)
-        })
-
-    return issues, sitemap_directives
-
-
-# -----------------------------
-# XML SITEMAP AUDIT
-# -----------------------------
-
-def parse_xml_sitemap(url, seen=None, depth=0):
-
-    if seen is None:
-        seen = set()
-
-    urls = []
-    issues = []
-
-    if url in seen or depth > 5:
-
-        issues.append({
-            "Issue": "Repeated sitemap reference or nesting limit",
-            "Source": "XML Sitemap",
-            "URL": url,
-            "Status": "",
-            "Details": "Repeated sitemap reference or excessive nesting."
-        })
-
-        return urls, issues
-
-    seen.add(url)
-
-    try:
-
-        body, _, _ = get_text(url)
-
-        root = ET.fromstring(body)
-
-        root_type = root.tag.split("}")[-1].lower()
-
-        if root_type == "sitemapindex":
-
-            children = [
-                loc.text.strip()
-                for loc in root.findall(".//{*}sitemap/{*}loc")
-                if loc.text and loc.text.strip()
-            ]
-
-            if not children:
-
-                issues.append({
-                    "Issue": "Empty XML sitemap index",
-                    "Source": "XML Sitemap",
-                    "URL": url,
-                    "Status": "",
-                    "Details": "No child sitemap URLs found."
-                })
-
-            for child in children:
-
-                child_urls, child_issues = parse_xml_sitemap(
-                    child, seen, depth + 1
-                )
-
-                urls.extend(child_urls)
-                issues.extend(child_issues)
-
-        elif root_type == "urlset":
-
-            urls = [
-                loc.text.strip()
-                for loc in root.findall(".//{*}url/{*}loc")
-                if loc.text and loc.text.strip()
-            ]
-
-            if not urls:
-
-                issues.append({
-                    "Issue": "XML sitemap contains no URLs",
-                    "Source": "XML Sitemap",
-                    "URL": url,
-                    "Status": "",
-                    "Details": "No loc URLs were found."
-                })
-
-        else:
-
-            issues.append({
-                "Issue": "Unexpected XML root element",
-                "Source": "XML Sitemap",
-                "URL": url,
-                "Status": "",
-                "Details": f"Unexpected root element: {root_type}."
-            })
-
-    except ET.ParseError as exc:
-
-        issues.append({
-            "Issue": "Invalid XML sitemap",
-            "Source": "XML Sitemap",
-            "URL": url,
-            "Status": "",
-            "Details": str(exc)
-        })
-
-    except requests.RequestException as exc:
-
-        issues.append({
-            "Issue": "XML sitemap unavailable",
-            "Source": "XML Sitemap",
-            "URL": url,
-            "Status": "",
-            "Details": str(exc)
-        })
-
-    except Exception as exc:
-
-        issues.append({
-            "Issue": "XML sitemap parsing error",
-            "Source": "XML Sitemap",
-            "URL": url,
-            "Status": "",
-            "Details": str(exc)
-        })
-
-    return urls, issues
-
-
-# -----------------------------
-# HTML SITEMAP AUDIT
-# -----------------------------
-
-def parse_html_sitemap(url):
-
-    try:
-
-        body, final_url, _ = get_text(url)
-
-        soup = BeautifulSoup(body, "html.parser")
-
-        links = []
-
-        for anchor in soup.find_all("a", href=True):
-
-            link = urljoin(final_url, anchor["href"].strip())
-
-            if urlparse(link).scheme in ("http", "https"):
-                links.append(link)
-
-        if not links:
-
-            return [], [{
-                "Issue": "No links found in HTML sitemap",
-                "Source": "HTML Sitemap",
-                "URL": url,
-                "Status": 200,
-                "Details": "The page loaded but no HTTP/HTTPS links were found."
-            }]
-
-        return links, []
-
-    except requests.RequestException as exc:
-
-        return [], [{
-            "Issue": "HTML sitemap unavailable",
-            "Source": "HTML Sitemap",
-            "URL": url,
-            "Status": "",
-            "Details": str(exc)
-        }]
-
-
-# -----------------------------
-# DUPLICATE URL CHECK
-# -----------------------------
-
-def find_duplicates(urls, source):
-
-    counts = Counter(normalize(url) for url in urls)
-
-    issues = []
-
-    for normalized_url, count in counts.items():
-
-        if count > 1:
-
-            originals = [
-                url for url in urls
-                if normalize(url) == normalized_url
-            ]
-
-            issues.append({
-                "Issue": "Duplicate URL",
-                "Source": source,
-                "URL": normalized_url,
-                "Status": "",
-                "Details": f"Found {count} occurrences: " + " | ".join(originals)
-            })
-
-    return issues
-
-
-# -----------------------------
-# BROKEN URL & REDIRECT CHECK
-# -----------------------------
-
-def check_page_urls(urls, source, limit):
-
-    unique_urls = list(dict.fromkeys(urls))
-
-    urls_to_check = unique_urls[:limit]
-
-    issues = []
-
-    with ThreadPoolExecutor(max_workers=8) as executor:
-
-        futures = {
-            executor.submit(
-                requests.get,
-                url,
-                headers=HEADERS,
-                timeout=TIMEOUT,
-                allow_redirects=True
-            ): url
-
-            for url in urls_to_check
-        }
-
-        for future in as_completed(futures):
-
-            original_url = futures[future]
-
-            try:
-
-                response = future.result()
-
-                status = response.status_code
-                final_url = response.url
-
-                response.close()
-
-                if status >= 400:
-
-                    issues.append({
-                        "Issue": "Broken URL",
-                        "Source": source,
-                        "URL": original_url,
-                        "Status": status,
-                        "Details": f"URL returned HTTP {status}."
-                    })
-
-                elif normalize(original_url) != normalize(final_url):
-
-                    issues.append({
-                        "Issue": "Redirecting URL",
-                        "Source": source,
-                        "URL": original_url,
-                        "Status": status,
-                        "Details": f"Redirects to {final_url}."
-                    })
-
-            except requests.RequestException as exc:
-
-                issues.append({
-                    "Issue": "URL request failed",
-                    "Source": source,
-                    "URL": original_url,
-                    "Status": "",
-                    "Details": str(exc)
-                })
-
-    if len(unique_urls) > limit:
-
-        issues.append({
-            "Issue": "URL check limit reached",
-            "Source": source,
-            "URL": "",
-            "Status": "",
-            "Details": f"Checked {limit} of {len(unique_urls)} unique URLs."
-        })
-
-    return issues
-
-
-# -----------------------------
-# DASHBOARD
-# -----------------------------
-
-st.title("Growth99 Robots.txt & Sitemap Auditor")
-
-st.caption(
-    "Automated Robots.txt, XML Sitemap and HTML Sitemap validation."
-)
-
-with st.sidebar:
-
-    st.header("Audit Settings")
-
-    url_limit = st.number_input(
-        "Maximum URLs to check per sitemap",
-        min_value=10,
-        max_value=10000,
-        value=500,
-        step=100
-    )
-
-    st.caption("Only detected issues are displayed.")
-
-
-# -----------------------------
-# INPUT
-# -----------------------------
-
-with st.form("audit_form"):
-
-    website = st.text_input(
-        "Website URL",
-        placeholder="https://example.com"
-    )
-
-    xml_url_input = st.text_input(
-        "XML Sitemap URL (Optional)",
-        placeholder="Auto-detect from robots.txt or try /sitemap.xml"
-    )
-
-    html_url_input = st.text_input(
-        "HTML Sitemap URL (Optional)",
-        placeholder="Enter HTML sitemap URL"
-    )
-
-    submitted = st.form_submit_button(
-        "Run Audit",
-        type="primary",
-        use_container_width=True
-    )
-
-
-# -----------------------------
-# RUN AUDIT
-# -----------------------------
-
-if submitted:
-
-    try:
-
-        base = clean_base(website)
-
-        # Robots audit
-
-        with st.spinner("Checking Robots.txt..."):
-
-            robots_issues, sitemap_directives = check_robots(base)
-
-        # XML sitemap audit
-
-        xml_targets = (
-            [xml_url_input.strip()]
-            if xml_url_input.strip()
-            else (
-                sitemap_directives
-                if sitemap_directives
-                else [urljoin(base + "/", "sitemap.xml")]
-            )
-        )
-
-        xml_urls = []
-        xml_issues = []
-
-        with st.spinner("Checking XML Sitemap..."):
-
-            for sitemap_url in dict.fromkeys(xml_targets):
-
-                found_urls, found_issues = parse_xml_sitemap(
-                    sitemap_url
-                )
-
-                xml_urls.extend(found_urls)
-                xml_issues.extend(found_issues)
-
-            xml_issues.extend(
-                find_duplicates(xml_urls, "XML Sitemap")
-            )
-
-            xml_issues.extend(
-                check_page_urls(
-                    xml_urls,
-                    "XML Sitemap",
-                    int(url_limit)
-                )
-            )
-
-        # HTML sitemap audit
-
-        if html_url_input.strip():
-
-            html_targets = [html_url_input.strip()]
-
-        else:
-
-            html_targets = [
-                urljoin(base + "/", "sitemap/"),
-                urljoin(base + "/", "sitemap.html")
-            ]
-
-        html_urls = []
-        html_issues = []
-
-        with st.spinner("Checking HTML Sitemap..."):
-
-            for sitemap_url in dict.fromkeys(html_targets):
-
-                found_urls, found_issues = parse_html_sitemap(
-                    sitemap_url
-                )
-
-                html_urls.extend(found_urls)
-
-                if html_url_input.strip():
-                    html_issues.extend(found_issues)
-
-            if not html_url_input.strip() and not html_urls:
-
-                html_issues.append({
-                    "Issue": "HTML sitemap not found",
-                    "Source": "HTML Sitemap",
-                    "URL": " | ".join(html_targets),
-                    "Status": "",
-                    "Details": "Neither default HTML sitemap path was found. Enter the correct URL if your site uses a custom path."
-                })
-
-            html_issues.extend(
-                find_duplicates(html_urls, "HTML Sitemap")
-            )
-
-            html_issues.extend(
-                check_page_urls(
-                    html_urls,
-                    "HTML Sitemap",
-                    int(url_limit)
-                )
-            )
-
-        # -----------------------------
-        # TOP STATUS INDICATORS
-        # -----------------------------
-
-        st.subheader("Audit Status")
-
-        col1, col2, col3 = st.columns(3)
-
-        status_data = [
-            ("Robots.txt", robots_issues),
-            ("XML Sitemap", xml_issues),
-            ("HTML Sitemap", html_issues)
-        ]
-
-        for column, (label, issue_list) in zip(
-            [col1, col2, col3],
-            status_data
-        ):
-
-            with column:
-
-                if issue_list:
-
-                    st.error(
-                        f"🔴 {label}\n\nIssues Found: {len(issue_list)}"
-                    )
-
-                else:
-
-                    st.success(
-                        f"🟢 {label}\n\nOK"
-                    )
-
-        st.divider()
-
-        # -----------------------------
-        # ISSUES ONLY
-        # -----------------------------
-
-        all_issues = (
-            robots_issues +
-            xml_issues +
-            html_issues
-        )
-
-        st.subheader("Detected Issues")
-
-        if all_issues:
-
-            st.warning(
-                f"{len(all_issues)} issue(s) detected."
-            )
-
-            issues_df = pd.DataFrame(all_issues)
-
-            columns = [
-                "Issue",
-                "Source",
-                "URL",
-                "Status",
-                "Details"
-            ]
-
-            issues_df = issues_df[
-                [col for col in columns if col in issues_df.columns]
-            ]
-
-            st.dataframe(
-                issues_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.download_button(
-                "Download Issues CSV",
-                data=issues_df.to_csv(
-                    index=False
-                ).encode("utf-8-sig"),
-                file_name="growth99-robots-sitemap-issues.csv",
-                mime="text/csv"
-            )
-
-        else:
-
-            st.success(
-                "No issues found. Robots.txt, XML Sitemap, and HTML Sitemap checks passed."
-            )
-
-    except Exception as exc:
-
-        st.error(
-            f"Audit could not be completed: {exc}"
-        )
-
-
-st.divider()
-
-st.caption(
-    "Growth99 SEO Audit Tools | Run audits only on websites you are authorized to check."
-)
+/**
+ * Sitemap checker: finds 404 pages and duplicate URLs.
+ * Sheet columns: A = Projects, B = Website URL, C = SEO Team Lead
+ * Results are added after your last used column; details go to "Sitemap Issues".
+ */
+const CFG = {
+  ISSUES: 'Sitemap Issues',
+  QUEUE: '_SitemapQueue',
+  BATCH: 40,                  // URLs checked in parallel
+  MAX_RUN_MS: 4 * 60 * 1000,  // pause before Google's 6-minute limit
+  MAX_SITEMAPS: 200,          // child sitemaps read per website
+  IGNORE_TRAILING_SLASH: true, // treat /page and /page/ as duplicates
+  GREEN: '#b7e1cd',
+  RED: '#f4c7c3'
+};
+
+const HEADERS = ['Sitemap URL', 'Total URLs', '404 Pages', 'Duplicate URLs',
+                 'Other Errors', 'Status', 'Last Checked'];
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Sitemap Checker')
+    .addItem('Check all websites', 'startCheck')
+    .addItem('Stop', 'stopCheck')
+    .addToUi();
+}
+
+/** Starts a fresh check. Run this from the tab that lists your projects. */
+function startCheck() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const main = ss.getActiveSheet();
+  if (main.getRange('B1').getDisplayValue().trim() !== 'Website URL') {
+    SpreadsheetApp.getUi().alert('Open the tab where B1 is "Website URL", then run again.');
+    return;
+  }
+  stopCheck();
+
+  // Find the result columns, or add them after the last used column
+  const top = main.getRange(1, 1, 1, main.getLastColumn()).getDisplayValues()[0];
+  let col = top.indexOf(HEADERS[0]) + 1;
+  if (!col) col = main.getLastColumn() + 1;
+  const extra = col + HEADERS.length - 1 - main.getMaxColumns();
+  if (extra > 0) main.insertColumnsAfter(main.getMaxColumns(), extra);
+  main.getRange(1, col, 1, HEADERS.length).setValues([HEADERS])
+    .setBackground('#b45f06').setFontColor('#ffffff').setFontWeight('bold');
+  if (main.getLastRow() > 1) {
+    main.getRange(2, col, main.getLastRow() - 1, HEADERS.length).clearContent().setBackground(null);
+  }
+
+  const issues = ss.getSheetByName(CFG.ISSUES) || ss.insertSheet(CFG.ISSUES);
+  issues.clear();
+  issues.appendRow(['Project', 'SEO Team Lead', 'Issue', 'URL', 'Found in Sitemap', 'Details']);
+  issues.getRange('A1:F1').setFontWeight('bold');
+  issues.setFrozenRows(1);
+  ss.setActiveSheet(main);
+
+  PropertiesService.getDocumentProperties()
+    .setProperties({ sheetId: String(main.getSheetId()), col: String(col), row: '2' });
+  runCheck();
+}
+
+/** Does the work, and resumes by itself until every row is done. */
+function runCheck() {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(1000)) return;
+
+  const started = Date.now();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getDocumentProperties();
+  const main = ss.getSheets().find(s => String(s.getSheetId()) === props.getProperty('sheetId'));
+  if (!main) { lock.releaseLock(); return; }
+
+  scheduleResume_(7); // safety net in case Google cuts this run off
+  const col = Number(props.getProperty('col'));
+  const queue = ss.getSheetByName(CFG.QUEUE) || ss.insertSheet(CFG.QUEUE).hideSheet();
+  let row = Number(props.getProperty('row'));
+
+  while (row <= main.getLastRow() && Date.now() - started < CFG.MAX_RUN_MS) {
+    const [project, site, lead] = main.getRange(row, 1, 1, 3).getDisplayValues()[0];
+    let job = JSON.parse(props.getProperty('job') || 'null');
+
+    if (site.trim() && !job) {
+      const tries = Number(props.getProperty('tries') || 0) + 1;
+      props.setProperty('tries', String(tries));
+      main.getRange(row, col + 5).setValue('Reading sitemap...');
+      SpreadsheetApp.flush();
+      try {
+        if (tries > 3) throw new Error('Sitemap too large or too slow');
+        job = buildJob_(site.trim(), project, lead, ss, queue);
+        props.setProperty('job', JSON.stringify(job));
+      } catch (e) {
+        main.getRange(row, col + 5, 1, 2).setValues([['Failed: ' + e.message, new Date()]]);
+        main.getRange(row, col + 5).setBackground(CFG.RED);
+      }
+    }
+
+    if (job) {
+      while (job.done < job.unique && Date.now() - started < CFG.MAX_RUN_MS) {
+        const size = Math.min(CFG.BATCH, job.unique - job.done);
+        const batch = queue.getRange(job.done + 1, 1, size, 2).getValues();
+        const codes = getStatuses_(batch.map(r => r[0]));
+        const found = [];
+        codes.forEach((code, i) => {
+          if (code === 200) return;
+          const is404 = code === 404 || code === 410;
+          if (is404) job.n404++; else job.other++;
+          found.push([project, lead, is404 ? '404 Page' : 'Other Error',
+                      batch[i][0], batch[i][1], code ? 'HTTP ' + code : 'No response']);
+        });
+        addIssues_(ss, found);
+        job.done += size;
+        props.setProperty('job', JSON.stringify(job));
+        main.getRange(row, col + 5).setValue(`Checking ${job.done}/${job.unique}`);
+        SpreadsheetApp.flush();
+      }
+      if (job.done < job.unique) break; // out of time, continue next run
+
+      const clean = !job.n404 && !job.dup && !job.other && !job.failed;
+      const status = clean ? 'OK' : job.failed ? 'Some sitemaps unreadable' : 'Issues found';
+      main.getRange(row, col, 1, HEADERS.length).setValues([[
+        job.sitemap, job.total, job.n404, job.dup, job.other, status, new Date()
+      ]]);
+      const colour = ok => ok ? CFG.GREEN : CFG.RED;
+      main.getRange(row, col + 2, 1, 4).setBackgrounds([[
+        colour(!job.n404), colour(!job.dup), colour(!job.other), colour(status === 'OK')
+      ]]);
+    }
+
+    row++;
+    props.setProperty('row', String(row));
+    props.deleteProperty('job');
+    props.deleteProperty('tries');
+  }
+
+  if (row > main.getLastRow()) {
+    deleteTriggers_();
+    ss.deleteSheet(queue);
+    ss.toast('Sitemap check complete');
+  } else {
+    scheduleResume_(1);
+  }
+  lock.releaseLock();
+}
+
+function stopCheck() {
+  deleteTriggers_();
+  const props = PropertiesService.getDocumentProperties();
+  ['row', 'job', 'tries'].forEach(k => props.deleteProperty(k));
+}
+
+/** Reads all sitemaps, logs duplicates and queues the unique URLs. */
+function buildJob_(site, project, lead, ss, queue) {
+  if (!/^https?:\/\//i.test(site)) site = 'https://' + site;
+  const pending = findSitemaps_(site);
+  if (!pending.length) throw new Error('No sitemap found');
+
+  const main = pending[0];
+  const seen = new Set();
+  const urls = new Map();
+  const broken = [];
+  let total = 0;
+
+  while (pending.length && seen.size < CFG.MAX_SITEMAPS) {
+    const sm = pending.shift();
+    if (seen.has(sm)) continue;
+    seen.add(sm);
+
+    const xml = readSitemap_(sm);
+    if (!xml) {
+      broken.push([project, lead, 'Sitemap Error', sm, main, 'Could not read sitemap']);
+      continue;
+    }
+    const locs = (xml.match(/<loc>[\s\S]*?<\/loc>/gi) || []).map(t =>
+      t.replace(/<\/?loc>|<!\[CDATA\[|\]\]>/gi, '').replace(/&amp;/g, '&').trim()
+    ).filter(Boolean);
+
+    if (/<sitemapindex/i.test(xml)) {
+      pending.push(...locs);
+      continue;
+    }
+    locs.forEach(u => {
+      total++;
+      const key = normalise_(u);
+      if (!urls.has(key)) urls.set(key, { url: u, maps: new Map() });
+      const maps = urls.get(key).maps; // sitemap -> times listed in it
+      maps.set(sm, (maps.get(sm) || 0) + 1);
+    });
+  }
+
+  if (!total) throw new Error('No URLs found in sitemap');
+
+  const list = [...urls.values()];
+  // Duplicate = listed 2+ times inside the SAME sitemap file
+  const dups = [];
+  list.forEach(i => i.maps.forEach((count, sm) => {
+    if (count > 1) {
+      dups.push([project, lead, 'Duplicate URL', i.url, sm, `Listed ${count} times`]);
+    }
+  }));
+  addIssues_(ss, broken.concat(dups));
+
+  queue.clear();
+  if (queue.getMaxRows() < list.length) {
+    queue.insertRowsAfter(queue.getMaxRows(), list.length - queue.getMaxRows());
+  }
+  queue.getRange(1, 1, list.length, 2)
+    .setValues(list.map(i => [i.url, [...i.maps.keys()].join('\n')]));
+
+  return { sitemap: main, total: total, unique: list.length, done: 0,
+           dup: dups.length, n404: 0, other: 0, failed: broken.length };
+}
+
+/** Looks in robots.txt first, then the usual sitemap locations. */
+function findSitemaps_(site) {
+  if (/\.xml(\.gz)?$/i.test(site)) return [site];
+  const origin = site.match(/^https?:\/\/[^\/?#]+/i)[0];
+
+  const robots = fetch_(origin + '/robots.txt');
+  if (robots && robots.getResponseCode() === 200) {
+    const listed = (robots.getContentText().match(/^\s*sitemap:\s*\S+/gim) || [])
+      .map(line => line.replace(/^\s*sitemap:\s*/i, ''))
+      .filter(u => readSitemap_(u));
+    if (listed.length) return listed;
+  }
+  const guess = ['/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml']
+    .map(p => origin + p).find(u => readSitemap_(u));
+  return guess ? [guess] : [];
+}
+
+function readSitemap_(url) {
+  const res = fetch_(url);
+  if (!res || res.getResponseCode() !== 200) return null;
+  let text = res.getContentText();
+  if (/\.gz$/i.test(url) && !/<(urlset|sitemapindex)/i.test(text)) {
+    try {
+      text = Utilities.ungzip(res.getBlob().setContentType('application/x-gzip')).getDataAsString();
+    } catch (e) { return null; }
+  }
+  return /<(urlset|sitemapindex)/i.test(text) ? text : null;
+}
+
+function fetch_(url) {
+  try {
+    return UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  } catch (e) {
+    return null;
+  }
+}
+
+/** Returns one HTTP status code per URL (0 = no response). */
+function getStatuses_(urls) {
+  try {
+    return UrlFetchApp.fetchAll(urls.map(u => ({ url: u, muteHttpExceptions: true })))
+      .map(r => r.getResponseCode());
+  } catch (e) {
+    // One bad URL fails the whole batch, so check them one by one
+    return urls.map(u => {
+      const r = fetch_(u);
+      return r ? r.getResponseCode() : 0;
+    });
+  }
+}
+
+function normalise_(url) {
+  let u = url.split('#')[0]
+    .replace(/^https?:\/\/[^\/?]+/i, host => host.toLowerCase());
+  if (CFG.IGNORE_TRAILING_SLASH) u = u.replace(/\/+(?=\?|$)/, '');
+  return u;
+}
+
+function addIssues_(ss, rows) {
+  if (!rows.length) return;
+  const sheet = ss.getSheetByName(CFG.ISSUES);
+  sheet.insertRowsAfter(sheet.getLastRow(), rows.length);
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 6).setValues(rows).setBackground(null);
+  sheet.getRange(sheet.getLastRow() - rows.length + 1, 3, rows.length, 1)
+    .setBackground(CFG.RED);
+}
+
+function scheduleResume_(minutes) {
+  deleteTriggers_();
+  ScriptApp.newTrigger('runCheck').timeBased().after(minutes * 60 * 1000).create();
+}
+
+function deleteTriggers_() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'runCheck')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+}
