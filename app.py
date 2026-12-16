@@ -13,8 +13,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-GREEN, RED = "#b7e1cd", "#f4c7c3"
-TEXT = "; color: #111111"  # keeps coloured cells readable in dark mode
+GREEN, RED = "#2e9e5b", "#e5534b"  # readable on dark and light
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; SitemapChecker/1.0)"}
 MAX_SITEMAPS = 200
 COLUMNS = ["Website URL"]
@@ -151,11 +150,11 @@ def check_site(site, ignore_slash, progress):
 def style(df):
     def colour(col):
         if col.name in ("404 Pages", "Duplicate URLs", "Other Errors"):
-            return ["" if pd.isna(v) else f"background-color: {RED if v else GREEN}{TEXT}" for v in col]
+            return ["" if pd.isna(v) else f"color: {RED if v else GREEN}" for v in col]
         if col.name == "Status":
-            return [f"background-color: {GREEN if v == 'OK' else RED}{TEXT}" for v in col]
+            return [f"color: {GREEN if v == 'OK' else RED}" for v in col]
         if col.name == "Issue":
-            return [f"background-color: {RED}{TEXT}"] * len(col)
+            return [f"color: {RED}"] * len(col)
         return [""] * len(col)
     return df.style.apply(colour)
 
@@ -181,7 +180,6 @@ def main():
     st.write("Find 404 pages and duplicate URLs in your website sitemaps.")
 
     sites = load_sites()
-    ignore_slash = st.checkbox("Treat /page and /page/ as the same URL", value=True)
 
     if st.button("Check websites", type="primary", disabled=sites.empty):
         results, all_issues = [], []
@@ -190,7 +188,7 @@ def main():
         for n, row in enumerate(sites.to_dict("records"), 1):
             overall.write(f"Website {n} of {len(sites)}: {row['Website URL']}")
             try:
-                summary, issues = check_site(row["Website URL"].strip(), ignore_slash, progress)
+                summary, issues = check_site(row["Website URL"].strip(), True, progress)
             except Exception as error:  # one bad site must not stop the rest
                 summary, issues = {"Status": f"Failed: {error}"}, []
             results.append({**row, **summary})
