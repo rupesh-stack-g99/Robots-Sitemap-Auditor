@@ -174,7 +174,7 @@ def to_excel(results, issues):
 
 def load_sites():
     """Websites are pasted one per line."""
-    text = st.text_area("One website per line [MAX 5 websites")
+    text = st.text_area("One website per line [MAX 5 websites]")
     sites = [s.strip() for s in text.splitlines() if s.strip()]
     # A link needs http:// or https:// to open the right page
     sites = [s if re.match(r"https?://", s, re.I) else "https://" + s for s in sites]
