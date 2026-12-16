@@ -176,7 +176,14 @@ def load_sites():
     """Websites are pasted one per line."""
     text = st.text_area("One website per line")
     sites = [s.strip() for s in text.splitlines() if s.strip()]
+    # A link needs http:// or https:// to open the right page
+    sites = [s if re.match(r"https?://", s, re.I) else "https://" + s for s in sites]
     return pd.DataFrame({"Website URL": sites}, dtype=str)
+
+
+def link_columns(*names):
+    """Shows these columns as links that open in a new tab."""
+    return {name: st.column_config.LinkColumn(name) for name in names}
 
 
 def main():
@@ -213,12 +220,14 @@ def main():
     if "report" in st.session_state:
         table, issue_table = st.session_state.report
         st.subheader("Results")
-        st.dataframe(style(table), hide_index=True)
+        st.dataframe(style(table), hide_index=True,
+                     column_config=link_columns("Website URL", "Sitemap URL"))
         st.subheader("Sitemap issues")
         if issue_table.empty:
             st.write("No issues to list.")
         else:
-            st.dataframe(style(issue_table), hide_index=True)
+            st.dataframe(style(issue_table), hide_index=True,
+                         column_config=link_columns("Website URL", "URL", "Found in Sitemap"))
         try:
             st.download_button("Download Excel report", to_excel(table, issue_table),
                                "sitemap_report.xlsx")
