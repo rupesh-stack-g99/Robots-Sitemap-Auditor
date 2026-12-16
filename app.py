@@ -1,230 +1,288 @@
-"""Streamlit sitemap checker: finds 404 pages and duplicate URLs."""
-import gzip
-import html
-import io
-import ipaddress
-import re
-import socket
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urljoin, urlsplit
+/**
+ * Sitemap checker: finds 404 pages and duplicate URLs.
+ * Sheet columns: A = Projects, B = Website URL, C = SEO Team Lead
+ * Results are added after your last used column; details go to "Sitemap Issues".
+ */
+const CFG = {
+  ISSUES: 'Sitemap Issues',
+  QUEUE: '_SitemapQueue',
+  BATCH: 40,                  // URLs checked in parallel
+  MAX_RUN_MS: 4 * 60 * 1000,  // pause before Google's 6-minute limit
+  MAX_SITEMAPS: 200,          // child sitemaps read per website
+  IGNORE_TRAILING_SLASH: true, // treat /page and /page/ as duplicates
+  GREEN: '#b7e1cd',
+  RED: '#f4c7c3'
+};
 
-import pandas as pd
-import requests
-import streamlit as st
+const HEADERS = ['Sitemap URL', 'Total URLs', '404 Pages', 'Duplicate URLs',
+                 'Other Errors', 'Status', 'Last Checked'];
 
-GREEN, RED = "#2e9e5b", "#e5534b"  # readable on dark and light
-HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; SitemapChecker/1.0)"}
-MAX_SITEMAPS = 200
-COLUMNS = ["Website URL"]
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Sitemap Checker')
+    .addItem('Check all websites', 'startCheck')
+    .addItem('Stop', 'stopCheck')
+    .addToUi();
+}
 
+/** Starts a fresh check. Run this from the tab that lists your projects. */
+function startCheck() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const main = ss.getActiveSheet();
+  if (main.getRange('B1').getDisplayValue().trim() !== 'Website URL') {
+    SpreadsheetApp.getUi().alert('Open the tab where B1 is "Website URL", then run again.');
+    return;
+  }
+  stopCheck();
 
-def is_public(url):
-    """Block private and local addresses, since anyone can use a hosted app."""
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(parts.hostname, None)
-    except (OSError, UnicodeError):
-        return False
-    return all(ipaddress.ip_address(i[4][0]).is_global for i in infos)
+  // Find the result columns, or add them after the last used column
+  const top = main.getRange(1, 1, 1, main.getLastColumn()).getDisplayValues()[0];
+  let col = top.indexOf(HEADERS[0]) + 1;
+  if (!col) col = main.getLastColumn() + 1;
+  const extra = col + HEADERS.length - 1 - main.getMaxColumns();
+  if (extra > 0) main.insertColumnsAfter(main.getMaxColumns(), extra);
+  main.getRange(1, col, 1, HEADERS.length).setValues([HEADERS])
+    .setBackground('#b45f06').setFontColor('#ffffff').setFontWeight('bold');
+  if (main.getLastRow() > 1) {
+    main.getRange(2, col, main.getLastRow() - 1, HEADERS.length).clearContent().setBackground(null);
+  }
 
+  const issues = ss.getSheetByName(CFG.ISSUES) || ss.insertSheet(CFG.ISSUES);
+  issues.clear();
+  issues.appendRow(['Project', 'SEO Team Lead', 'Issue', 'URL', 'Found in Sitemap', 'Details']);
+  issues.getRange('A1:F1').setFontWeight('bold');
+  issues.setFrozenRows(1);
+  ss.setActiveSheet(main);
 
-def fetch(url, body=True):
-    """GET a URL, checking every redirect. Returns (status, content); 0 = failed."""
-    try:
-        for _ in range(8):
-            if not is_public(url):
-                return 0, b""
-            with requests.get(url, headers=HEADERS, timeout=20, stream=True,
-                              allow_redirects=False) as r:
-                if r.is_redirect:
-                    url = urljoin(url, r.headers["location"])
-                    continue
-                return r.status_code, r.content if body else b""
-    except (requests.RequestException, ValueError):
-        pass
-    return 0, b""
+  PropertiesService.getDocumentProperties()
+    .setProperties({ sheetId: String(main.getSheetId()), col: String(col), row: '2' });
+  runCheck();
+}
 
+/** Does the work, and resumes by itself until every row is done. */
+function runCheck() {
+  const lock = LockService.getDocumentLock();
+  if (!lock.tryLock(1000)) return;
 
-def read_sitemap(url):
-    status, data = fetch(url)
-    if status != 200:
-        return None
-    if data[:2] == b"\x1f\x8b":
-        try:
-            data = gzip.decompress(data)
-        except (OSError, EOFError):
-            return None
-    text = data.decode("utf-8", errors="replace")
-    return text if re.search(r"<(urlset|sitemapindex)", text, re.I) else None
+  const started = Date.now();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const props = PropertiesService.getDocumentProperties();
+  const main = ss.getSheets().find(s => String(s.getSheetId()) === props.getProperty('sheetId'));
+  if (!main) { lock.releaseLock(); return; }
 
+  scheduleResume_(7); // safety net in case Google cuts this run off
+  const col = Number(props.getProperty('col'));
+  const queue = ss.getSheetByName(CFG.QUEUE) || ss.insertSheet(CFG.QUEUE).hideSheet();
+  let row = Number(props.getProperty('row'));
 
-def find_sitemaps(site):
-    if re.search(r"\.xml(\.gz)?$", site, re.I):
-        return [site]
-    parts = urlsplit(site)
-    origin = f"{parts.scheme}://{parts.netloc}"
-    status, data = fetch(origin + "/robots.txt")
-    if status == 200:
-        listed = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", data.decode("utf-8", "replace"))
-        if listed:
-            return listed
-    for path in ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"):
-        if read_sitemap(origin + path):
-            return [origin + path]
-    return []
+  while (row <= main.getLastRow() && Date.now() - started < CFG.MAX_RUN_MS) {
+    const [project, site, lead] = main.getRange(row, 1, 1, 3).getDisplayValues()[0];
+    let job = JSON.parse(props.getProperty('job') || 'null');
 
+    if (site.trim() && !job) {
+      const tries = Number(props.getProperty('tries') || 0) + 1;
+      props.setProperty('tries', String(tries));
+      main.getRange(row, col + 5).setValue('Reading sitemap...');
+      SpreadsheetApp.flush();
+      try {
+        if (tries > 3) throw new Error('Sitemap too large or too slow');
+        job = buildJob_(site.trim(), project, lead, ss, queue);
+        props.setProperty('job', JSON.stringify(job));
+      } catch (e) {
+        main.getRange(row, col + 5, 1, 2).setValues([['Failed: ' + e.message, new Date()]]);
+        main.getRange(row, col + 5).setBackground(CFG.RED);
+      }
+    }
 
-def normalise(url, ignore_slash):
-    parts = urlsplit(url.split("#")[0])
-    path = parts.path.rstrip("/") if ignore_slash else parts.path
-    query = f"?{parts.query}" if parts.query else ""
-    return f"{parts.scheme.lower()}://{parts.netloc.lower()}{path}{query}"
+    if (job) {
+      while (job.done < job.unique && Date.now() - started < CFG.MAX_RUN_MS) {
+        const size = Math.min(CFG.BATCH, job.unique - job.done);
+        const batch = queue.getRange(job.done + 1, 1, size, 2).getValues();
+        const codes = getStatuses_(batch.map(r => r[0]));
+        const found = [];
+        codes.forEach((code, i) => {
+          if (code === 200) return;
+          const is404 = code === 404 || code === 410;
+          if (is404) job.n404++; else job.other++;
+          found.push([project, lead, is404 ? '404 Page' : 'Other Error',
+                      batch[i][0], batch[i][1], code ? 'HTTP ' + code : 'No response']);
+        });
+        addIssues_(ss, found);
+        job.done += size;
+        props.setProperty('job', JSON.stringify(job));
+        main.getRange(row, col + 5).setValue(`Checking ${job.done}/${job.unique}`);
+        SpreadsheetApp.flush();
+      }
+      if (job.done < job.unique) break; // out of time, continue next run
 
+      const clean = !job.n404 && !job.dup && !job.other && !job.failed;
+      const status = clean ? 'OK' : job.failed ? 'Some sitemaps unreadable' : 'Issues found';
+      main.getRange(row, col, 1, HEADERS.length).setValues([[
+        job.sitemap, job.total, job.n404, job.dup, job.other, status, new Date()
+      ]]);
+      const colour = ok => ok ? CFG.GREEN : CFG.RED;
+      main.getRange(row, col + 2, 1, 4).setBackgrounds([[
+        colour(!job.n404), colour(!job.dup), colour(!job.other), colour(status === 'OK')
+      ]]);
+    }
 
-def check_site(site, ignore_slash, progress):
-    """Returns (summary, issues) for one website."""
-    if not re.match(r"https?://", site, re.I):
-        site = "https://" + site
-    pending = find_sitemaps(site)
-    if not pending:
-        raise ValueError("No sitemap found")
+    row++;
+    props.setProperty('row', String(row));
+    props.deleteProperty('job');
+    props.deleteProperty('tries');
+  }
 
-    main, seen, urls, issues = pending[0], set(), {}, []
-    total = duplicates = unreadable = 0
-    while pending and len(seen) < MAX_SITEMAPS:
-        sitemap = pending.pop(0)
-        if sitemap in seen:
-            continue
-        seen.add(sitemap)
-        xml = read_sitemap(sitemap)
-        if xml is None:
-            unreadable += 1
-            issues.append(("Sitemap Error", sitemap, sitemap, "Could not read sitemap"))
-            continue
-        locs = [html.unescape(re.sub(r"<!\[CDATA\[|\]\]>", "", x)).strip()
-                for x in re.findall(r"<loc>(.*?)</loc>", xml, re.I | re.S)]
-        locs = [u for u in locs if u]
-        if re.search(r"<sitemapindex", xml, re.I):
-            pending.extend(locs)
-            continue
+  if (row > main.getLastRow()) {
+    deleteTriggers_();
+    ss.deleteSheet(queue);
+    ss.toast('Sitemap check complete');
+  } else {
+    scheduleResume_(1);
+  }
+  lock.releaseLock();
+}
 
-        total += len(locs)
-        # Duplicates are counted within this one sitemap file only
-        first = {}
-        keys = [normalise(u, ignore_slash) for u in locs]
-        for key, url in zip(keys, locs):
-            first.setdefault(key, url)
-            urls.setdefault(key, (url, sitemap))
-        for key, count in Counter(keys).items():
-            if count > 1:
-                duplicates += 1
-                issues.append(("Duplicate URL", first[key], sitemap, f"Listed {count} times"))
+function stopCheck() {
+  deleteTriggers_();
+  const props = PropertiesService.getDocumentProperties();
+  ['row', 'job', 'tries'].forEach(k => props.deleteProperty(k));
+}
 
-    if not total:
-        raise ValueError("No URLs found in sitemap")
+/** Reads all sitemaps, logs duplicates and queues the unique URLs. */
+function buildJob_(site, project, lead, ss, queue) {
+  if (!/^https?:\/\//i.test(site)) site = 'https://' + site;
+  const pending = findSitemaps_(site);
+  if (!pending.length) throw new Error('No sitemap found');
 
-    not_found = other = 0
-    items = list(urls.values())
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        codes = pool.map(lambda item: fetch(item[0], body=False)[0], items)
-        for n, ((url, sitemap), code) in enumerate(zip(items, codes), 1):
-            progress.progress(n / len(items), text=f"Checking {n} of {len(items)} URLs")
-            if code == 200:
-                continue
-            is_404 = code in (404, 410)
-            not_found += is_404
-            other += not is_404
-            issues.append(("404 Page" if is_404 else "Other Error", url, sitemap,
-                           f"HTTP {code}" if code else "No response"))
+  const main = pending[0];
+  const seen = new Set();
+  const urls = new Map();
+  const broken = [];
+  let total = 0;
 
-    clean = not (not_found or duplicates or other or unreadable)
-    summary = {"Sitemap URL": main, "Total URLs": total, "404 Pages": not_found,
-               "Duplicate URLs": duplicates, "Other Errors": other,
-               "Status": "OK" if clean else "Issues found"}
-    return summary, issues
+  while (pending.length && seen.size < CFG.MAX_SITEMAPS) {
+    const sm = pending.shift();
+    if (seen.has(sm)) continue;
+    seen.add(sm);
 
+    const xml = readSitemap_(sm);
+    if (!xml) {
+      broken.push([project, lead, 'Sitemap Error', sm, main, 'Could not read sitemap']);
+      continue;
+    }
+    const locs = (xml.match(/<loc>[\s\S]*?<\/loc>/gi) || []).map(t =>
+      t.replace(/<\/?loc>|<!\[CDATA\[|\]\]>/gi, '').replace(/&amp;/g, '&').trim()
+    ).filter(u => u && !/\.kml(\?|#|$)/i.test(u)); // skip .kml files
 
-def style(df):
-    def colour(col):
-        if col.name in ("404 Pages", "Duplicate URLs", "Other Errors"):
-            return ["" if pd.isna(v) else f"color: {RED if v else GREEN}" for v in col]
-        if col.name == "Status":
-            return [f"color: {GREEN if v == 'OK' else RED}" for v in col]
-        if col.name == "Issue":
-            return [f"color: {RED}"] * len(col)
-        return [""] * len(col)
-    return df.style.apply(colour)
+    if (/<sitemapindex/i.test(xml)) {
+      pending.push(...locs);
+      continue;
+    }
+    locs.forEach(u => {
+      total++;
+      const key = normalise_(u);
+      if (!urls.has(key)) urls.set(key, { url: u, maps: new Map() });
+      const maps = urls.get(key).maps; // sitemap -> times listed in it
+      maps.set(sm, (maps.get(sm) || 0) + 1);
+    });
+  }
 
+  if (!total) throw new Error('No URLs found in sitemap');
 
-def to_excel(results, issues):
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        style(results).to_excel(writer, sheet_name="Results", index=False)
-        style(issues).to_excel(writer, sheet_name="Sitemap Issues", index=False)
-    return buffer.getvalue()
+  const list = [...urls.values()];
+  // Duplicate = listed 2+ times inside the SAME sitemap file
+  const dups = [];
+  list.forEach(i => i.maps.forEach((count, sm) => {
+    if (count > 1) {
+      dups.push([project, lead, 'Duplicate URL', i.url, sm, `Listed ${count} times`]);
+    }
+  }));
+  addIssues_(ss, broken.concat(dups));
 
+  queue.clear();
+  if (queue.getMaxRows() < list.length) {
+    queue.insertRowsAfter(queue.getMaxRows(), list.length - queue.getMaxRows());
+  }
+  queue.getRange(1, 1, list.length, 2)
+    .setValues(list.map(i => [i.url, [...i.maps.keys()].join('\n')]));
 
-def load_sites():
-    """Websites are pasted one per line."""
-    text = st.text_area("One website per line")
-    sites = [s.strip() for s in text.splitlines() if s.strip()]
-    return pd.DataFrame({"Website URL": sites}, dtype=str)
+  return { sitemap: main, total: total, unique: list.length, done: 0,
+           dup: dups.length, n404: 0, other: 0, failed: broken.length };
+}
 
+/** Looks in robots.txt first, then the usual sitemap locations. */
+function findSitemaps_(site) {
+  if (/\.xml(\.gz)?$/i.test(site)) return [site];
+  const origin = site.match(/^https?:\/\/[^\/?#]+/i)[0];
 
-def main():
-    st.set_page_config(page_title="Sitemap Checker", page_icon="🔍", layout="wide")
-    st.title("Sitemap Checker")
-    st.write("Find 404 pages and duplicate URLs in your website sitemaps.")
+  const robots = fetch_(origin + '/robots.txt');
+  if (robots && robots.getResponseCode() === 200) {
+    const listed = (robots.getContentText().match(/^\s*sitemap:\s*\S+/gim) || [])
+      .map(line => line.replace(/^\s*sitemap:\s*/i, ''))
+      .filter(u => readSitemap_(u));
+    if (listed.length) return listed;
+  }
+  const guess = ['/sitemap.xml', '/sitemap_index.xml', '/wp-sitemap.xml']
+    .map(p => origin + p).find(u => readSitemap_(u));
+  return guess ? [guess] : [];
+}
 
-    sites = load_sites()
+function readSitemap_(url) {
+  const res = fetch_(url);
+  if (!res || res.getResponseCode() !== 200) return null;
+  let text = res.getContentText();
+  if (/\.gz$/i.test(url) && !/<(urlset|sitemapindex)/i.test(text)) {
+    try {
+      text = Utilities.ungzip(res.getBlob().setContentType('application/x-gzip')).getDataAsString();
+    } catch (e) { return null; }
+  }
+  return /<(urlset|sitemapindex)/i.test(text) ? text : null;
+}
 
-    if st.button("Check websites", type="primary", disabled=sites.empty):
-        results, all_issues = [], []
-        overall = st.empty()
-        progress = st.empty()
-        for n, row in enumerate(sites.to_dict("records"), 1):
-            overall.write(f"Website {n} of {len(sites)}: {row['Website URL']}")
-            try:
-                summary, issues = check_site(row["Website URL"].strip(), True, progress)
-            except Exception as error:  # one bad site must not stop the rest
-                summary, issues = {"Status": f"Failed: {error}"}, []
-            results.append({**row, **summary})
-            all_issues += [(row["Website URL"], *i) for i in issues]
-        overall.empty()
-        progress.empty()
+function fetch_(url) {
+  try {
+    return UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  } catch (e) {
+    return null;
+  }
+}
 
-        table = pd.DataFrame(results, columns=COLUMNS + [
-            "Sitemap URL", "Total URLs", "404 Pages", "Duplicate URLs",
-            "Other Errors", "Status"])
-        for col in ("Total URLs", "404 Pages", "Duplicate URLs", "Other Errors"):
-            table[col] = table[col].astype("Int64")
-        issue_table = pd.DataFrame(all_issues, columns=[
-            "Website URL", "Issue", "URL", "Found in Sitemap", "Details"])
-        st.session_state.report = (table, issue_table)
+/** Returns one HTTP status code per URL (0 = no response). */
+function getStatuses_(urls) {
+  try {
+    return UrlFetchApp.fetchAll(urls.map(u => ({ url: u, muteHttpExceptions: true })))
+      .map(r => r.getResponseCode());
+  } catch (e) {
+    // One bad URL fails the whole batch, so check them one by one
+    return urls.map(u => {
+      const r = fetch_(u);
+      return r ? r.getResponseCode() : 0;
+    });
+  }
+}
 
-    if "report" in st.session_state:
-        table, issue_table = st.session_state.report
-        st.subheader("Results")
-        st.dataframe(style(table), hide_index=True)
-        st.subheader("Sitemap issues")
-        if issue_table.empty:
-            st.write("No issues to list.")
-        else:
-            st.dataframe(style(issue_table), hide_index=True)
-        try:
-            st.download_button("Download Excel report", to_excel(table, issue_table),
-                               "sitemap_report.xlsx")
-        except ImportError:  # openpyxl is not installed
-            st.warning("Excel export needs openpyxl. Add it to requirements.txt. "
-                       "CSV downloads are available below.")
-            st.download_button("Download results (CSV)", table.to_csv(index=False),
-                               "sitemap_results.csv")
-            st.download_button("Download issues (CSV)", issue_table.to_csv(index=False),
-                               "sitemap_issues.csv")
+function normalise_(url) {
+  let u = url.split('#')[0]
+    .replace(/^https?:\/\/[^\/?]+/i, host => host.toLowerCase());
+  if (CFG.IGNORE_TRAILING_SLASH) u = u.replace(/\/+(?=\?|$)/, '');
+  return u;
+}
 
+function addIssues_(ss, rows) {
+  if (!rows.length) return;
+  const sheet = ss.getSheetByName(CFG.ISSUES);
+  sheet.insertRowsAfter(sheet.getLastRow(), rows.length);
+  sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 6).setValues(rows).setBackground(null);
+  sheet.getRange(sheet.getLastRow() - rows.length + 1, 3, rows.length, 1)
+    .setBackground(CFG.RED);
+}
 
-if __name__ == "__main__":
-    main()
+function scheduleResume_(minutes) {
+  deleteTriggers_();
+  ScriptApp.newTrigger('runCheck').timeBased().after(minutes * 60 * 1000).create();
+}
+
+function deleteTriggers_() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'runCheck')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+}
